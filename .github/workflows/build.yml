@@ -1,1 +1,268 @@
-a
+name: build-offline-fortran
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - name: Write source files
+        run: |
+          mkdir -p guest package/offline-fortran
+          cat > guest/Dockerfile <<'__EOF__'
+          # 32-bit Alpine with gfortran, packed entirely into RAM (initramfs) so that the
+          # saved machine state contains everything and nothing is fetched afterwards.
+          FROM i386/alpine:3.21
+          RUN apk add --no-cache gfortran musl-dev linux-virt
+          COPY init run.sh /
+          RUN chmod +x /init /run.sh && \
+              KV=$(ls /lib/modules) && M=/lib/modules/$KV/kernel && \
+              mkdir /keep /out && cp /boot/vmlinuz-virt /out/vmlinuz && \
+              for d in drivers/virtio net/9p fs/9p fs/netfs fs/fscache; do \
+                if [ -d $M/$d ]; then mkdir -p /keep/$d && cp -r $M/$d/. /keep/$d/; fi; done && \
+              rm -rf $M && mv /keep $M && depmod $KV && \
+              rm -rf /boot /lib/firmware /usr/share/man /usr/share/info /usr/share/locale && \
+              find /usr -name cc1 -delete && find /usr -name lto1 -delete && \
+              rm -f /usr/lib/libgfortran.a /usr/lib/libc.a && \
+              find /usr -name libgfortran.a -delete && \
+              cd / && find . \( -path ./proc -o -path ./sys -o -path ./dev -o -path ./out -o -path ./var/cache \) -prune -o -print \
+                | cpio -o -H newc | gzip -9 > /out/initrd.gz
+          __EOF__
+          cat > guest/init <<'__EOF__'
+          #!/bin/sh
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+          mkdir -p /proc /sys /dev /tmp /job
+          mount -t proc proc /proc
+          mount -t sysfs sys /sys
+          mount -t devtmpfs dev /dev
+          modprobe virtio_pci
+          modprobe 9pnet_virtio
+          modprobe 9p
+          mount -t 9p -o trans=virtio,version=9p2000.L,cache=none host9p /job || echo "@FAIL@ no 9p"
+          exec 0</dev/ttyS0 1>/dev/ttyS0 2>&1
+          stty -echo
+
+          # compile once before the state is saved, so compiler files are already warm
+          cd /tmp
+          printf '      PRINT *, 1\n      END\n' > w.f
+          printf 'program w\n  print *, 1\nend program\n' > w.f90
+          if gfortran -std=legacy -ffixed-form w.f -o w && ./w && gfortran -std=f95 -ffree-form w.f90 -o w && ./w; then
+              rm -f w w.f w.f90
+              echo "@READY@"
+          else
+              echo "@FAIL@ warm-up compile failed"
+          fi
+
+          while read -r cmd mode; do
+              [ "$cmd" = run ] && sh /run.sh "$mode"
+              echo "@DONE@"
+          done
+          exec sh
+          __EOF__
+          cat > guest/run.sh <<'__EOF__'
+          # Mirrors compile.php. The host puts main.src, stdin.txt and data files in /job.
+          rm -rf /tmp/w /tmp/b; mkdir -p /tmp/w /tmp/b
+          mv /job/main.src /tmp/b/main.src
+          mv /job/stdin.txt /tmp/b/stdin.txt
+          rm -f /job/out.txt /job/status.txt
+          for f in /job/*; do [ -f "$f" ] && mv "$f" /tmp/w/; done
+
+          # -mfpmath=sse: do REAL arithmetic the way a 64-bit server does (not x87)
+          if [ "$1" = f95 ]; then ext=f90; flags="-std=f95 -ffree-form -Wall"; else ext=f; flags="-std=legacy -ffixed-form"; fi
+          mv /tmp/b/main.src /tmp/b/main.$ext
+          if gfortran $flags -msse2 -mfpmath=sse -o /tmp/b/a.out /tmp/b/main.$ext > /tmp/b/out 2>&1; then
+              cd /tmp/w
+              timeout 20 /tmp/b/a.out < /tmp/b/stdin.txt > /tmp/b/out 2>&1
+              code=$?
+              if [ $code = 0 ]; then st=success; else st=runtime_error; fi
+              [ $code = 143 ] && echo "Time Limit Exceeded." >> /tmp/b/out
+              cd /tmp
+          else
+              st=compile_error
+          fi
+          head -c 102400 /tmp/b/out > /job/out.txt
+          echo -n $st > /job/status.txt
+          __EOF__
+          cat > package/offline-fortran/runner.mjs <<'__EOF__'
+          // Drives the Linux machine. Used by BOTH the GitHub test and the browser page.
+          export const MACHINE = { memory_size: 384 * 1024 * 1024, vga_memory_size: 2 * 1024 * 1024, filesystem: {}, autostart: true };
+
+          export function createRunner(V86, options) {
+              const emulator = new V86({ ...MACHINE, ...options });
+              let log = '', waiting = null;
+              emulator.add_listener('serial0-output-byte', b => {
+                  log = (log + String.fromCharCode(b)).slice(-4000);
+                  if (waiting && log.includes(waiting.marker)) { const w = waiting; waiting = null; w.resolve(); }
+                  else if (waiting && /@FAIL@.*\n/.test(log)) { const w = waiting; waiting = null; w.reject(new Error(log.slice(-1500))); }
+              });
+              const waitFor = (marker, ms) => new Promise((resolve, reject) => {
+                  const t = setTimeout(() => { waiting = null; reject(new Error('Timed out. Last output:\n' + log.slice(-1500))); }, ms);
+                  waiting = { marker, resolve: () => { clearTimeout(t); resolve(); }, reject: e => { clearTimeout(t); reject(e); } };
+              });
+              const enc = new TextEncoder(), dec = new TextDecoder();
+
+              async function run(mode, code, input = '', files = {}) {
+                  for (const [name, text] of Object.entries(files)) {
+                      const safe = name.split(/[\\/]/).pop().replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+|\.+$/g, '');
+                      if (safe && !['main.src', 'stdin.txt', 'out.txt', 'status.txt'].includes(safe))
+                          await emulator.create_file('/' + safe, enc.encode(text));
+                  }
+                  await emulator.create_file('/main.src', enc.encode(code + '\n'));
+                  await emulator.create_file('/stdin.txt', enc.encode(input + '\n'));
+                  log = '';
+                  const done = waitFor('@DONE@', 180000);
+                  emulator.serial0_send('run ' + (mode === 'f95' ? 'f95' : 'f77') + '\n');
+                  await done;
+                  const output = dec.decode(await emulator.read_file('/out.txt')).replace(/\n+$/, '');
+                  const status = dec.decode(await emulator.read_file('/status.txt'));
+                  return { status, output };
+              }
+              return { emulator, run, waitFor };
+          }
+          __EOF__
+          cat > build.mjs <<'__EOF__'
+          // Boots the machine under Node, saves its state, then restores that state and tests it.
+          import fs from 'node:fs';
+          import zlib from 'node:zlib';
+          import path from 'node:path';
+          import { execFileSync } from 'node:child_process';
+          import os from 'node:os';
+          import { V86 } from 'v86';
+          import { createRunner } from './package/offline-fortran/runner.mjs';
+
+          const buf = f => { const b = fs.readFileSync(f); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); };
+          const base = {
+              wasm_path: path.resolve('node_modules/v86/build/v86.wasm'),
+              bios: { buffer: buf('bios/seabios.bin') },
+              vga_bios: { buffer: buf('bios/vgabios.bin') },
+          };
+          const secs = t => ((Date.now() - t) / 1000).toFixed(1) + ' s';
+          const mb = n => (n / 1048576).toFixed(1) + ' MB';
+          const report = [];
+          const say = line => { console.log(line); report.push(line); };
+
+          console.log('Booting Linux (a few minutes)...');
+          let t = Date.now();
+          let r = createRunner(V86, { ...base, bzimage: { buffer: buf('out/vmlinuz') }, initrd: { buffer: buf('out/initrd.gz') },
+              cmdline: 'console=ttyS0 rdinit=/init init_on_free=1 tsc=reliable' });
+          await r.waitFor('@READY@', 20 * 60000);
+          say('Cold boot + warm-up: ' + secs(t));
+          const state = new Uint8Array(await r.emulator.save_state());
+          const packed = zlib.gzipSync(state, { level: 9 });
+          fs.mkdirSync('package/offline-fortran/dist', { recursive: true });
+          fs.writeFileSync('package/offline-fortran/dist/state.bin.gz', packed);
+          await r.emulator.destroy();
+          fs.copyFileSync('node_modules/v86/build/libv86.mjs', 'package/offline-fortran/dist/libv86.mjs');
+          fs.copyFileSync('node_modules/v86/build/v86.wasm', 'package/offline-fortran/dist/v86.wasm');
+          for (const f of ['seabios.bin', 'vgabios.bin']) fs.copyFileSync('bios/' + f, 'package/offline-fortran/dist/' + f);
+          const total = fs.readdirSync('package/offline-fortran/dist').reduce((s, f) => s + fs.statSync('package/offline-fortran/dist/' + f).size, 0);
+          say('**Offline download: ' + mb(total) + '** (state ' + mb(packed.length) + ', ' + mb(state.length) + ' unpacked)');
+
+          t = Date.now();
+          r = createRunner(V86, { ...base, initial_state: { buffer: state.buffer } });
+          await new Promise(ok => r.emulator.add_listener('emulator-started', ok));
+          say('Restore saved state: ' + secs(t));
+
+          const tests = [
+              ['f77 loop and FORMAT', 'f77', `      PROGRAM T
+                INTEGER I
+                REAL S
+                S = 0.0
+                DO 10 I = 1, 100
+                   S = S + 1.0 / I
+             10 CONTINUE
+                WRITE(*,20) S
+             20 FORMAT('SUM = ', F12.6)
+                PRINT *, S, SQRT(2.0D0)
+                END`, ''],
+              ['f95 module and arrays', 'f95', `module m
+          contains
+            real function mean(a)
+              real, intent(in) :: a(:)
+              mean = sum(a) / size(a)
+            end function
+          end module
+          program t
+            use m
+            implicit none
+            real, allocatable :: a(:)
+            integer :: i, n
+            read *, n
+            allocate(a(n))
+            a = [(real(i)**0.5, i = 1, n)]
+            print *, mean(a)
+          end program`, '50'],
+              ['data file', 'f77', `      REAL A, B
+                OPEN(1, FILE='NUM.DAT', STATUS='OLD')
+                READ(1,*) A, B
+                PRINT *, A*B
+                END`, '', { 'NUM.DAT': '3.5 4' }],
+              ['runtime error', 'f95', `program t
+            integer :: a(3), i
+            i = 5
+            read *, i
+            a(i) = 1
+            open(1, file='NOPE.DAT', status='old')
+          end program`, '2'],
+              ['compile error', 'f77', `      PRNT *, 1
+                END`, ''],
+          ];
+
+          const native = fs.mkdtempSync(path.join(os.tmpdir(), 'n-'));
+          function server(mode, code, input, files = {}) {   // same compiler flags as compile.php, on 64-bit Linux
+              const dir = fs.mkdtempSync(path.join(native, 'x-'));
+              const src = mode === 'f95' ? 'main.f90' : 'main.f';
+              fs.writeFileSync(path.join(dir, src), code + '\n');
+              for (const [n, c] of Object.entries(files)) fs.writeFileSync(path.join(dir, n), c);
+              const flags = mode === 'f95' ? ['-std=f95', '-ffree-form', '-Wall'] : ['-std=legacy', '-ffixed-form'];
+              try { execFileSync('gfortran', [...flags, '-o', 'a.out', src], { cwd: dir, stdio: 'pipe' }); }
+              catch { return { status: 'compile_error' }; }
+              try { return { status: 'success', output: execFileSync('./a.out', { cwd: dir, input: input + '\n', stdio: 'pipe' }).toString().replace(/\n+$/, '') }; }
+              catch { return { status: 'runtime_error' }; }
+          }
+
+          let failed = 0;
+          for (const [name, mode, code, input, files] of tests) {
+              t = Date.now();
+              const got = await r.run(mode, code, input, files || {});
+              const time = secs(t), want = server(mode, code, input, files || {});
+              const same = got.status === want.status && (got.status !== 'success' || got.output === want.output);
+              if (!same) failed++;
+              say(`- ${same ? 'SAME' : 'DIFFERENT'} | ${name} | ${time} | ${got.status}`);
+              console.log(got.output);
+              if (!same) say('```\nbrowser: ' + got.output + '\nserver:  ' + (want.output ?? want.status) + '\n```');
+          }
+          await r.emulator.destroy();
+          // Manifest the site uses to download the engine
+          const files = fs.readdirSync('package/offline-fortran/dist').map(f => ({ name: 'dist/' + f, size: fs.statSync('package/offline-fortran/dist/' + f).size }));
+          files.push({ name: 'runner.mjs', size: fs.statSync('package/offline-fortran/runner.mjs').size });
+          fs.writeFileSync('package/offline-fortran/version.json', JSON.stringify({ version: String(Date.now()), bytes: files.reduce((s, f) => s + f.size, 0), files }));
+          if (failed) fs.rmSync('package/offline-fortran/version.json');   // a failed build is never offered to users
+          if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, report.join('\n') + '\n');
+          process.exit(failed ? 1 : 0);
+          __EOF__
+          cat > package/offline-fortran/.htaccess <<'__EOF__'
+          AddType text/javascript .mjs
+          AddType application/wasm .wasm
+          __EOF__
+      - name: Tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y gfortran
+          npm install v86
+          mkdir -p bios
+          for f in seabios.bin vgabios.bin; do curl -fL -o bios/$f https://raw.githubusercontent.com/copy/v86/master/bios/$f; done
+      - name: Build Linux + gfortran
+        run: |
+          docker build --platform linux/386 -t fortran-guest guest
+          id=$(docker create --platform linux/386 fortran-guest)
+          docker cp $id:/out ./out
+          ls -l out
+      - name: Save state and test
+        run: node build.mjs
+      - uses: actions/upload-artifact@v6
+        if: success()
+        with:
+          name: offline-fortran
+          path: package
+          include-hidden-files: true
